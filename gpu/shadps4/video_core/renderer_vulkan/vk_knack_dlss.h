@@ -66,6 +66,11 @@ public:
     /// Before every compute dispatch: DLSS runs ahead of the game's post-processing.
     void OnDispatch(u64 cs_hash);
 
+    /// Before every draw is recorded: true for the game's FXAA pass while DLSS has run in this frame (the
+    /// game's FXAA reads a copy of the image DLSS just produced and writes it back, blurring it a second time;
+    /// DLSS is the anti-aliasing). Without DLSS in the frame the game's own FXAA is left alone.
+    [[nodiscard]] bool SkipDraw(u64 ps_hash) const;
+
     /// The pass that copies a finished frame to a display buffer: the next frame starts.
     void OnDisplayPass();
 
@@ -99,6 +104,8 @@ private:
     bool flip_jitter_x = false, flip_jitter_y = false;  ///< the signs of the jitter handed to DLSS
     bool swap_jitter = false;                           ///< jitter x and y exchanged when handed to DLSS
     float mip_bias = -1.0f;                             ///< see SceneMipBias
+    bool skip_fxaa = true;                              ///< see SkipDraw (GOW3_KNACK_DLSS_KEEP_FXAA=1 keeps the game's FXAA)
+    u64 fxaa_ps_hash = 0x4bab0bac;                      ///< the game's FXAA pixel shader (seen in every capture)
     u32 debug_mode = 0;  ///< 0 off, 1..4 see knack_dlss.comp (motion, split screen, difference)
     bool hdr_input = true;  ///< DLSS told the scene colour is linear HDR
     bool ldr_mode = true;  ///< run on the tone-mapped 8-bit image before the game's SMAA (the default), not on the HDR
@@ -123,7 +130,7 @@ private:
     u32 frames_without_run = 0;
     // Counters for the log line every StatsFrames frames (what really happened, for finding mistakes).
     struct Stats {
-        u32 frames = 0, boundaries_ignored = 0, runs = 0, resets = 0, bail_outs = 0;
+        u32 frames = 0, boundaries_ignored = 0, runs = 0, resets = 0, bail_outs = 0, fxaa_skipped = 0;
         u64 jittered_draws = 0;
     };
     mutable Stats stats;

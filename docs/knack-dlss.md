@@ -48,6 +48,14 @@ Found in frame captures and in the dumped G-buffer shaders of 1.10 (the same eng
 * **Merge** (`MERGE_PASS`): DLSS's colour replaces the RGB of the image it ran on (RGBA8, or RGBA16F in the HDR mode),
   its alpha stays; the game's SMAA and UI (and, in the HDR mode, the whole post-processing) then follow as always.
 
+The game's own anti-aliasing is FXAA, and it runs *after* DLSS: the post-tonemap chain is the tone mapping (`ca24c69d`),
+objects drawn over it, the compute `5c718000` (a copy of the image into an auxiliary one, R and B swapped), a full-screen
+pass `4bab0bac` that reads that copy and writes the image back (43 texture samples along edges, constants 0.125, 1/24,
+0.75: FXAA), and a final composition (`9ab7e73e`) into the UI target. DLSS in front of `5c718000` therefore gave a
+smoothed image that FXAA then blurred a second time; `KnackDlss::SkipDraw` (called from `Rasterizer::DrawRecord`, next to the
+diagnostic `SkippedDraw`) skips that pass in every frame in which DLSS has run, so DLSS is the anti-aliasing and the
+composition reads its image. Frames without DLSS (menus, DLSS off) keep the game's FXAA.
+
 Sharpness: measured on aligned, same-content background regions of an RTX 2060 Super (static camera), the first
 tone-mapped-image version was 21-23% *softer* than the game without DLSS (Laplacian variance 0.77-0.79 of it). The guide
 names two usual causes of that, the jitter handed to DLSS with a wrong sign or axis and the missing negative texture LOD
@@ -69,6 +77,8 @@ than 250 ms restarts the history).
 * `GOW3_KNACK_DLSS_FLIP_MV=1`, or `_FLIP_MV_X=1` / `_FLIP_MV_Y=1`: motion vectors with the other sign.
 * `GOW3_KNACK_DLSS_FLIP_JITTER=1`, or `_FLIP_JITTER_X=1` / `_FLIP_JITTER_Y=1`: the jitter handed to DLSS with the
   other sign (the rendering itself is not changed).
+* `GOW3_KNACK_DLSS_KEEP_FXAA=1`: keep the game's own FXAA pass (skipped by default while DLSS runs, see below);
+  `GOW3_KNACK_DLSS_FXAA_PS=<hex hash>` names another pixel shader to skip.
 * `GOW3_KNACK_DLSS_MIP_BIAS=<float>`: the texture LOD bias for scene draws (default -1.0, the DLSS guide's
   log2(render / display) - 1 for DLAA; 0 turns it off). Given to every draw that uses the scene depth, the Z
   pre-pass too, so alpha-tested edges agree (`Rasterizer::BindResources` asks `KnackDlss::SceneMipBias`).

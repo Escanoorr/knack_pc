@@ -83,6 +83,10 @@ KnackDlss::KnackDlss(const Instance& instance_, Scheduler& scheduler_,
     }
     hdr_input = !EnvFlag0("GOW3_KNACK_DLSS_HDR");
     swap_jitter = EnvFlag("GOW3_KNACK_DLSS_SWAP_JITTER");
+    skip_fxaa = !EnvFlag("GOW3_KNACK_DLSS_KEEP_FXAA");
+    if (const char* env = std::getenv("GOW3_KNACK_DLSS_FXAA_PS"); env && env[0]) {
+        fxaa_ps_hash = std::strtoull(env, nullptr, 16);
+    }
     if (const char* env = std::getenv("GOW3_KNACK_DLSS_MIP_BIAS"); env && env[0]) {
         mip_bias = static_cast<float>(std::atof(env));
     }
@@ -199,6 +203,17 @@ std::array<float, 2> KnackDlss::DrawJitter(VideoCore::ImageId depth, u32 num_ind
                                    : jitter;
 }
 
+bool KnackDlss::SkipDraw(u64 ps_hash) const {
+    if (!skip_fxaa || !ran_this_frame || ps_hash != fxaa_ps_hash) {
+        return false;
+    }
+    if (stats.fxaa_skipped++ == 0 && frames_run <= 1) {
+        std::printf("KnackDlss: the game's FXAA (pixel shader %08llx) is skipped while DLSS runs\n",
+                    static_cast<unsigned long long>(fxaa_ps_hash));
+    }
+    return true;
+}
+
 float KnackDlss::SceneMipBias(VideoCore::ImageId depth) const {
     if (mip_bias == 0.0f || !frame_valid || done || !depth || !IsSceneDepth(depth)) {
         return 0.0f;
@@ -235,10 +250,10 @@ void KnackDlss::OnDisplayPass() {
     if (gbuffer_seen && ++stats.frames >= StatsFrames) {
         std::printf("KnackDlss: last %u frames of the 3D scene: DLSS ran in %u, history restarted %u times, "
                     "%u frames skipped it, %.1f jittered draws per frame, %u extra display-buffer draws "
-                    "ignored; jitter now %+.3f %+.3f\n",
+                    "ignored, the game's FXAA skipped %u times; jitter now %+.3f %+.3f\n",
                     stats.frames, stats.runs, stats.resets, stats.bail_outs,
                     double(stats.jittered_draws) / double(stats.frames), stats.boundaries_ignored,
-                    double(jitter[0]), double(jitter[1]));
+                    stats.fxaa_skipped, double(jitter[0]), double(jitter[1]));
         stats = {};
     }
     if (gbuffer_seen && !ran_this_frame) {

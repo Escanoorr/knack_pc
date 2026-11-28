@@ -1050,6 +1050,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (SkippedDraw(pipeline, Regs().num_indices)) {
         return;
     }
+    // knack: the game's FXAA after DLSS (see KnackDlss::SkipDraw).
+    if (knack_dlss->Enabled()) {
+        const auto* fxaa_ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        if (knack_dlss->SkipDraw(fxaa_ps ? fxaa_ps->pgm_hash : 0)) {
+            return;
+        }
+    }
     DiagPassBoundary(false);
     const auto& regs = Regs();
     // knack: the same pass ends DLSS's frame.
