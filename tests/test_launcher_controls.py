@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import queue
@@ -71,6 +72,24 @@ class ControlMapTest(unittest.TestCase):
         self.assertEqual(launcher.INI_DEFAULTS['cheat_very_hard'], '0')
         self.assertIn('cheat_double_jumps', launcher.INI_FLAGS)
         self.assertIn('cheat_very_hard', launcher.INI_FLAGS)
+
+    def test_controller_buttons_and_stick(self):
+        # #145: the first connected pad's buttons; the left stick past a quarter reads as the D-pad.
+        def pad(raw):
+            def get_state(index, state):
+                if index != 1:
+                    return 1167  # ERROR_DEVICE_NOT_CONNECTED
+                state[4:6], state[8:10], state[10:12] = (v.to_bytes(2, 'little', signed=True) for v in raw)
+                return 0
+            return get_state
+        with mock.patch.object(launcher, '_xinput', pad((0x1000, 0, 0)), create=True):
+            self.assertEqual(launcher.xinput_buttons(), 0x1000)
+        with mock.patch.object(launcher, '_xinput', pad((0, -20000, 20000)), create=True):
+            self.assertEqual(launcher.xinput_buttons(), 0x1 | 0x4)
+        with mock.patch.object(launcher, '_xinput', pad((0x200, 20000, -20000)), create=True):
+            self.assertEqual(launcher.xinput_buttons(), 0x200 | 0x2 | 0x8)
+        with mock.patch.object(launcher, '_xinput', lambda _i, _s: 1167, create=True):
+            self.assertIsNone(launcher.xinput_buttons())
 
     def test_pipeline_binary_cache_switch(self):
         settings = {**launcher.APP_DEFAULTS}
@@ -717,10 +736,89 @@ class PortableTest(unittest.TestCase):
                 importlib.reload(launcher)
 
 
+class LauncherGamepadSwitchTest(unittest.TestCase):
+    def test_the_switch_off_ignores_the_controller(self):
+        # players who move the mouse with the stick turn the launcher's controller off.
+        for on, calls in ((True, 1), (False, 0)):
+            app = types.SimpleNamespace(var=lambda key, store, on=on: types.SimpleNamespace(get=lambda: on),
+                                        root=mock.Mock(), gamepad_action=mock.Mock(), poll_gamepad=None,
+                                        in_front=lambda: True)
+            app.root.wm_frame.return_value = '0x10'
+            with mock.patch.object(launcher, 'xinput_buttons', return_value=0x1000), \
+                    mock.patch.object(launcher, 'ctypes', create=True) as fake_ctypes:
+                fake_ctypes.windll.user32.GetForegroundWindow.return_value = 0x10
+                launcher.Launcher.poll_gamepad(app)
+            self.assertEqual(app.gamepad_action.call_count, calls)
+
+
+class LinuxLauncherTest(unittest.TestCase):
+    def test_joystick_events_give_the_launcher_buttons(self):
+        # #28: /dev/input/js* events (time, value, type, number), keys by kernel code.
+        pad = launcher.LinuxPad()
+        pad.keys, pad.axes = (0x130, 0x131, 0x133, 0x134, 0x136, 0x137, 0x13a, 0x13b), (0x00, 0x01, 0x10, 0x11)
+        event = lambda value, kind, number: struct.pack('<IhBB', 0, value, kind, number)
+        pad.feed(event(0, 0x81, 0) + event(0, 0x82, 1))  # the starting state: nothing held
+        self.assertEqual(pad.buttons(), 0)
+        pad.feed(event(1, 1, 0) + event(-32767, 2, 1) + event(1, 1, 7))  # A, stick up, Start
+        self.assertEqual(pad.buttons(), 0x1000 | 0x1 | 0x10)
+        pad.feed(event(0, 1, 0) + event(0, 2, 1) + event(32767, 2, 2))  # released; hat right
+        self.assertEqual(pad.buttons(), 0x10 | 0x8)
+
+    def test_linux_offers_the_appimage_and_swaps_it_in(self):
+        import io
+        release = {'tag_name': 'windows-v9.9.9', 'html_url': 'p', 'body': '', 'assets': [
+            {'name': 'knack-windows.zip', 'browser_download_url': 'z'},
+            {'name': 'knack-x86_64.AppImage', 'browser_download_url': 'a'}]}
+        response = lambda *_a, **_k: io.BytesIO(json.dumps(release).encode())
+        for windows, url in ((True, 'z'), (False, 'a')):
+            with mock.patch.object(launcher, 'WINDOWS', windows),                     mock.patch.object(launcher.urllib.request, 'urlopen', response):
+                self.assertEqual(launcher.latest_release()[1], url)
+        with tempfile.TemporaryDirectory() as folder:
+            running, new = Path(folder) / 'w.AppImage', Path(folder) / 'w.AppImage.part'
+            running.write_bytes(b'old')
+            new.write_bytes(b'new')
+            with mock.patch.object(launcher.subprocess, 'Popen') as started:
+                launcher.install_appimage(new, running)
+            self.assertEqual(running.read_bytes(), b'new')
+            self.assertFalse(new.exists())
+            self.assertEqual(started.call_args[0][0], [str(running)])
+
+
+class UpdateDownloadTest(unittest.TestCase):
+    def test_a_cut_download_is_an_error_and_a_whole_zip_is_kept(self):
+        # the connection ended early and the launcher said "File is not a zip file".
+        import io
+        import zipfile
+        whole = io.BytesIO()
+        with zipfile.ZipFile(whole, 'w') as package:
+            package.writestr('Knack.exe', b'x' * 5000)
+        data = whole.getvalue()
+
+        def opener(body, length):
+            response = io.BytesIO(body)
+            response.headers = {'Content-Length': str(length)}
+            return lambda request, timeout: response
+        with tempfile.TemporaryDirectory() as folder:
+            archive = Path(folder) / 'update.zip'
+            with self.assertRaises(OSError):
+                launcher.download_update('https://example.invalid/w.zip', archive, opener=opener(data[:100], len(data)))
+            with self.assertRaises(OSError):  # no length from the server and not a zip
+                launcher.download_update('https://example.invalid/w.zip', archive, opener=opener(b'<html>', 0))
+            launcher.download_update('https://example.invalid/w.zip', archive, opener=opener(data, len(data)))
+            self.assertTrue(zipfile.is_zipfile(archive))
+
+
+class UpdateCheckDefaultTest(unittest.TestCase):
+    def test_update_check_is_on_by_default(self):
+        # #26: a new key: the old 'check_updates' was saved off in everyone's settings.
+        self.assertIs(launcher.APP_DEFAULTS['update_popup'], True)
+        self.assertNotIn('check_updates', launcher.APP_DEFAULTS)
+
+
 class ReleaseVersionTest(unittest.TestCase):
     def test_knack_release(self):
-        self.assertEqual(launcher.VERSION, '0.1.12')
-        self.assertGreater(launcher.version_tuple('v0.1.13'), launcher.version_tuple(launcher.VERSION))
+        self.assertEqual(launcher.VERSION, '0.1.14')
+        self.assertGreater(launcher.version_tuple('v0.1.15'), launcher.version_tuple(launcher.VERSION))
         self.assertGreater(launcher.version_tuple(launcher.VERSION), launcher.version_tuple('v0.1.7'))
 
     def test_first_start_is_in_english(self):
